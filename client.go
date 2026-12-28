@@ -199,6 +199,7 @@ type path struct {
 
 	// Silent TXT-drop detection: a run of TXT queries that timed out with no answer at all, and
 	// the AAAA probe that tells silent filtering from ordinary loss.
+	lastTXTAnswer  time.Time // last authenticated TXT answer, timely or late
 	txtTimeouts    int
 	typeProbeDue   bool      // the run reached the threshold: send an AAAA probe
 	typeProbing    bool      // an AAAA probe is in flight
@@ -704,14 +705,24 @@ func (p *path) onLoss(now time.Time) {
 func (p *path) switchToAAAA() {
 	p.qtype = typeAAAA
 	p.outN, p.outIdx, p.consec, p.suspended = 0, 0, 0, time.Time{}
-	p.txtTimeouts, p.typeProbeDue, p.typeProbing, p.typeProbeFails, p.typeProbeNext = 0, false, false, 0, time.Time{}
+	p.lastTXTAnswer, p.txtTimeouts, p.typeProbeDue, p.typeProbing, p.typeProbeFails, p.typeProbeNext = time.Time{}, 0, false, false, 0, time.Time{}
 }
 
-// noteTXTAnswer clears the silent-drop suspicion after an authenticated TXT answer.
-func (p *path) noteTXTAnswer(qtype uint16) {
+// noteTXTAnswer clears the silent-drop suspicion after an authenticated TXT answer, timely or
+// late. lastTXTAnswer also marks the cut-off for the next run: only queries sent after it count.
+func (p *path) noteTXTAnswer(qtype uint16, now time.Time) {
 	if qtype == typeTXT && p.qtype == typeTXT {
+		p.lastTXTAnswer = now
 		p.txtTimeouts, p.typeProbeDue, p.typeProbeFails, p.typeProbeNext = 0, false, 0, time.Time{}
 	}
+}
+
+// probeFailed records a probe that timed out, or whose authenticated reply arrived only after
+// its deadline, and backs off before another.
+func (p *path) probeFailed(now time.Time) {
+	p.typeProbing = false
+	p.typeProbeFails++
+	p.typeProbeNext = now.Add(txtProbeBackoff(p.typeProbeFails))
 }
 
 // txtProbeBackoff is how long to wait after a failed AAAA probe before another may be sent:
@@ -1001,9 +1012,7 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused, silent bool
 		p.probeFails++
 	}
 	if q.typeProbe {
-		p.typeProbing = false
-		p.typeProbeFails++
-		p.typeProbeNext = now.Add(txtProbeBackoff(p.typeProbeFails))
+		p.probeFailed(now)
 	}
 	// A promoted name length that then fails repeatedly goes back to the safe length for good.
 	if p.nameLen > c.cfg.SafeQName && p.consec >= 2 {
@@ -1025,15 +1034,15 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused, silent bool
 		}
 		if q.qtype == typeTXT && p.qtype == typeTXT {
 			switch {
-			case silent && q.sent.After(p.lastSuccess):
-				// Count only a query sent since the last authenticated answer: with several
+			case silent && q.sent.After(p.lastTXTAnswer):
+				// Count only a query sent since the last authenticated TXT answer: with several
 				// queries in flight, scattered random loss makes several expire together even
 				// though others sent among them were answered.
 				p.txtTimeouts++
 				if p.txtTimeouts >= c.cfg.TXTProbeAfter {
 					p.typeProbeDue = true
 				}
-			case !silent && q.sent.After(p.lastSuccess):
+			case !silent && q.sent.After(p.lastTXTAnswer):
 				// A response (even an error) for a query of the current run broke the silence.
 				p.txtTimeouts, p.typeProbeDue = 0, false
 			}
@@ -1386,6 +1395,7 @@ func (c *Client) onAnswer(msg []byte) {
 		// before its answer. A path answering on time is left alone, since a late answer there
 		// may be a resolver's own retry, whose round trip the client can't measure.
 		p.onLate(q.sent, now.Sub(q.sent)-held)
+		p.noteTXTAnswer(q.qtype, now)
 		return
 	}
 	p.inflight--
@@ -1398,11 +1408,15 @@ func (c *Client) onAnswer(msg []byte) {
 	}
 	p.onSuccess(now, now.Sub(q.sent)-held, c.cfg.MaxPathWindow)
 	if q.typeProbe {
-		if p.qtype == typeTXT {
+		switch {
+		case !now.Before(q.deadline):
+			// The reply came after the probe's deadline but before expiry bookkeeping ran.
+			p.probeFailed(now)
+		case p.qtype == typeTXT:
 			p.switchToAAAA()
 		}
 	} else {
-		p.noteTXTAnswer(q.qtype)
+		p.noteTXTAnswer(q.qtype, now)
 	}
 	p.sizeOutcome(q.class, false, now)
 }
@@ -1424,14 +1438,20 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 		p.onLate(q.sent, now.Sub(q.sent))
 	}
 	if q.typeProbe {
-		if !q.expired {
+		switch {
+		case q.expired:
+			// Already counted as a failed probe by failLocked; onLate learned any RTT above.
+		case !now.Before(q.deadline):
+			// Authenticated but after the deadline, before expiry bookkeeping ran.
+			p.probeFailed(now)
+		default:
 			p.typeProbing = false
 			if p.qtype == typeTXT {
 				p.switchToAAAA()
 			}
 		}
-	} else if !q.expired {
-		p.noteTXTAnswer(q.qtype)
+	} else {
+		p.noteTXTAnswer(q.qtype, now)
 	}
 	if cs.established {
 		return

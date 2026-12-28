@@ -60,7 +60,7 @@ func TestConsecutiveTXTTimeoutsTriggerOneAAAAProbe(t *testing.T) {
 	p := c.paths[0]
 	p.verified = true
 	now := time.Now()
-	p.lastSuccess = now.Add(-time.Minute)
+	p.lastTXTAnswer = now.Add(-time.Minute)
 
 	for range 2 {
 		failTXT(c, p, now.Add(-time.Second), now, true)
@@ -155,13 +155,13 @@ func TestScatteredTXTExpiriesDoNotTriggerProbe(t *testing.T) {
 	p := c.paths[0]
 	p.verified = true
 	base := time.Now()
-	p.lastSuccess = base
+	p.lastTXTAnswer = base
 
 	// Four queries sent together; three are answered, one is lost. The answer arrives after the
 	// query was sent, so its expiry is not part of a run of unanswered queries.
 	t0 := base.Add(time.Second)
 	p.onSuccess(t0.Add(10*time.Millisecond), 10*time.Millisecond, c.cfg.MaxPathWindow)
-	p.noteTXTAnswer(typeTXT)
+	p.noteTXTAnswer(typeTXT, t0.Add(10*time.Millisecond))
 	failTXT(c, p, t0, t0.Add(200*time.Millisecond), true)
 	if p.txtTimeouts != 0 || p.typeProbeDue {
 		t.Fatalf("a loss sent before the last answer counted: txtTimeouts=%d due=%v", p.txtTimeouts, p.typeProbeDue)
@@ -173,7 +173,7 @@ func TestScatteredTXTExpiriesDoNotTriggerProbe(t *testing.T) {
 
 	// An error response for a query of the current run resets the count.
 	t1 := t0.Add(time.Second)
-	p.lastSuccess = t1.Add(-time.Second)
+	p.lastTXTAnswer = t1.Add(-time.Second)
 	failTXT(c, p, t1.Add(-100*time.Millisecond), t1, true)
 	if p.txtTimeouts != 1 {
 		t.Fatalf("txtTimeouts = %d, want 1", p.txtTimeouts)
@@ -203,7 +203,7 @@ func TestRefusedAAAAProbeDoesNotSwitch(t *testing.T) {
 	p := c.paths[0]
 	p.verified = true
 	now := time.Now()
-	p.lastSuccess = now.Add(-time.Minute)
+	p.lastTXTAnswer = now.Add(-time.Minute)
 	failTXT(c, p, now.Add(-time.Second), now, true)
 	c.probeTypesLocked(now)
 	q := pendingProbe(c)
@@ -259,6 +259,7 @@ func TestHelloProbeAuthentication(t *testing.T) {
 		}
 		t.Cleanup(func() { c.Close() })
 		c.mu.Lock()
+		t.Cleanup(func() { c.mu.Unlock() })
 		eph, _ := ecdh.X25519().GenerateKey(rand.Reader)
 		cs := &clientSession{eph: eph, ready: make(chan struct{})}
 		c.sess = cs
@@ -279,7 +280,6 @@ func TestHelloProbeAuthentication(t *testing.T) {
 
 	t.Run("forged then late", func(t *testing.T) {
 		c, cs, p, q, now := setup(t)
-		defer c.mu.Unlock()
 		if !q.hello || q.qtype != typeAAAA || q.sess != cs || questionQType(q.question) != typeAAAA {
 			t.Fatalf("hello probe: hello=%v qtype=%d", q.hello, q.qtype)
 		}
@@ -313,9 +313,23 @@ func TestHelloProbeAuthentication(t *testing.T) {
 		}
 	})
 
+	t.Run("after deadline before expiry bookkeeping", func(t *testing.T) {
+		c, cs, p, q, _ := setup(t)
+		reply, _, _, err := serverHello(priv, cs.eph.PublicKey().Bytes(), 9)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.onHelloLocked(q, reply, q.deadline.Add(time.Millisecond))
+		if p.qtype != typeTXT || p.typeProbing || p.typeProbeFails != 1 {
+			t.Fatalf("reply after deadline: qtype=%d probing=%v fails=%d", p.qtype, p.typeProbing, p.typeProbeFails)
+		}
+		if p.typeProbeNext.IsZero() {
+			t.Fatal("late probe reply set no backoff")
+		}
+	})
+
 	t.Run("on time valid", func(t *testing.T) {
 		c, cs, p, q, now := setup(t)
-		defer c.mu.Unlock()
 		reply, _, _, err := serverHello(priv, cs.eph.PublicKey().Bytes(), 8)
 		if err != nil {
 			t.Fatal(err)
@@ -347,6 +361,7 @@ func TestDataProbeAuthentication(t *testing.T) {
 		}
 		c := probeClient(t, Config{TXTProbeAfter: 1})
 		c.mu.Lock()
+		t.Cleanup(func() { c.mu.Unlock() })
 		cs := &clientSession{ready: make(chan struct{}), established: true, sid: 42, eph: eph}
 		cs.session = newSession(true, streamConfig{StreamWindow: 1 << 16, SendBuffer: 1 << 16, MaxStreams: 4}, up, down)
 		close(cs.ready)
@@ -354,7 +369,7 @@ func TestDataProbeAuthentication(t *testing.T) {
 		p := c.paths[0]
 		p.verified = true
 		now := time.Now()
-		p.lastSuccess = now.Add(-time.Minute)
+		p.lastTXTAnswer = now.Add(-time.Minute)
 		failTXT(c, p, now.Add(-time.Second), now, true)
 		c.probeTypesLocked(now)
 		q := pendingProbe(c)
@@ -384,7 +399,6 @@ func TestDataProbeAuthentication(t *testing.T) {
 		c.mu.Unlock()
 		c.onAnswer(answer(q, good))
 		c.mu.Lock()
-		defer c.mu.Unlock()
 		if p.qtype != typeAAAA || p.typeProbing || p.inflight != 0 {
 			t.Fatalf("valid data probe answer: qtype=%d probing=%v inflight=%d", p.qtype, p.typeProbing, p.inflight)
 		}
@@ -393,9 +407,23 @@ func TestDataProbeAuthentication(t *testing.T) {
 		}
 	})
 
+	t.Run("reply after deadline before expiry bookkeeping", func(t *testing.T) {
+		c, _, p, q, down, _ := setup(t)
+		good := down.sealDown(0, q.pn, []byte{0, 0, 0, 0, 0, 0})
+		q.deadline = time.Now().Add(-time.Millisecond)
+		c.mu.Unlock()
+		c.onAnswer(answer(q, good))
+		c.mu.Lock()
+		if p.qtype != typeTXT || p.typeProbing || p.typeProbeFails != 1 {
+			t.Fatalf("reply after deadline: qtype=%d probing=%v fails=%d", p.qtype, p.typeProbing, p.typeProbeFails)
+		}
+		if p.typeProbeNext.IsZero() || pendingProbe(c) != nil {
+			t.Fatalf("late probe reply: next=%v probePending=%v", p.typeProbeNext, pendingProbe(c) != nil)
+		}
+	})
+
 	t.Run("late valid", func(t *testing.T) {
 		c, _, p, q, down, now := setup(t)
-		defer c.mu.Unlock()
 		good := down.sealDown(0, q.pn, []byte{0, 0, 0, 0, 0, 0})
 		q.expired = true
 		c.failLocked(q, now.Add(time.Second), false, false)
@@ -407,6 +435,104 @@ func TestDataProbeAuthentication(t *testing.T) {
 		}
 		if p.typeProbing || p.typeProbeFails != 1 {
 			t.Fatalf("probing=%v fails=%d", p.typeProbing, p.typeProbeFails)
+		}
+	})
+}
+
+// A late but authenticated TXT answer still proves TXT works (slowly), so it clears silent-drop
+// suspicion and becomes the cut-off: expiries of queries sent before it don't count toward a new
+// run.
+func TestLateAuthenticatedTXTAnswerResetsSuspicion(t *testing.T) {
+	t.Run("hello", func(t *testing.T) {
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{"192.0.2.1:53"}, TCP: "off", TXTProbeAfter: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.mu.Lock()
+		t.Cleanup(func() { c.mu.Unlock() })
+		eph, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		cs := &clientSession{eph: eph, ready: make(chan struct{})}
+		c.sess = cs
+		p := c.paths[0]
+		now := time.Now()
+		for range 2 {
+			p.inflight++
+			q := &pendingQuery{p: p, sess: cs, hello: true, qtype: typeTXT, sent: now.Add(-time.Second), deadline: now, errRcode: -1}
+			c.failLocked(q, now, false, true)
+		}
+		if p.txtTimeouts != 2 || !p.typeProbeDue {
+			t.Fatalf("before late answer: txtTimeouts=%d due=%v", p.txtTimeouts, p.typeProbeDue)
+		}
+		reply, _, _, err := serverHello(priv, eph.PublicKey().Bytes(), 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldSent := now.Add(-2 * time.Second)
+		late := now.Add(time.Second)
+		q := &pendingQuery{txn: 9, p: p, sess: cs, hello: true, qtype: typeTXT, sent: oldSent, deadline: now, expired: true, errRcode: -1}
+		c.onHelloLocked(q, reply, late)
+		if p.txtTimeouts != 0 || p.typeProbeDue || !p.lastTXTAnswer.Equal(late) {
+			t.Fatalf("after late TXT hello answer: txtTimeouts=%d due=%v lastTXTAnswer=%v", p.txtTimeouts, p.typeProbeDue, p.lastTXTAnswer)
+		}
+		failTXT(c, p, oldSent, late.Add(time.Second), true)
+		if p.txtTimeouts != 0 || p.typeProbeDue {
+			t.Fatalf("expiry sent before the late answer counted: txtTimeouts=%d due=%v", p.txtTimeouts, p.typeProbeDue)
+		}
+		failTXT(c, p, late.Add(time.Millisecond), late.Add(2*time.Second), true)
+		if p.txtTimeouts != 1 {
+			t.Fatalf("expiry sent after the late answer: txtTimeouts=%d, want 1", p.txtTimeouts)
+		}
+	})
+
+	t.Run("data", func(t *testing.T) {
+		_, priv, _ := ed25519.GenerateKey(rand.Reader)
+		eph, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		_, up, down, err := serverHello(priv, eph.PublicKey().Bytes(), 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := probeClient(t, Config{TXTProbeAfter: 2})
+		c.mu.Lock()
+		t.Cleanup(func() { c.mu.Unlock() })
+		cs := &clientSession{ready: make(chan struct{}), established: true, sid: 5, eph: eph}
+		cs.session = newSession(true, streamConfig{StreamWindow: 1 << 16, SendBuffer: 1 << 16, MaxStreams: 4}, up, down)
+		close(cs.ready)
+		c.sess = cs
+		p := c.paths[0]
+		p.verified = true
+		now := time.Now()
+		for range 2 {
+			failTXT(c, p, now.Add(-time.Second), now, true)
+		}
+		if p.txtTimeouts != 2 || !p.typeProbeDue {
+			t.Fatalf("before late answer: txtTimeouts=%d due=%v", p.txtTimeouts, p.typeProbeDue)
+		}
+		z, _ := parseZone(testZone)
+		pq, err := parseQuery(appendQuery(nil, 0x4242, make([]byte, 16), z, typeTXT, 1232), z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldSent := now.Add(-2 * time.Second)
+		p.inflight++
+		q := &pendingQuery{txn: pq.txn, p: p, sess: cs, question: pq.question, pn: 1, qtype: typeTXT, sent: oldSent, deadline: now, expired: true, errRcode: -1}
+		c.pending[q.txn] = q
+		msg := appendAnswer(nil, pq, rcodeOK, down.sealDown(0, q.pn, []byte{0, 0, 0, 0, 0, 0}))
+		c.mu.Unlock()
+		c.onAnswer(msg)
+		c.mu.Lock()
+		if p.txtTimeouts != 0 || p.typeProbeDue || p.lastTXTAnswer.IsZero() {
+			t.Fatalf("after late TXT data answer: txtTimeouts=%d due=%v lastTXTAnswer=%v", p.txtTimeouts, p.typeProbeDue, p.lastTXTAnswer)
+		}
+		late := time.Now()
+		failTXT(c, p, oldSent, late.Add(time.Second), true)
+		if p.txtTimeouts != 0 || p.typeProbeDue {
+			t.Fatalf("expiry sent before the late answer counted: txtTimeouts=%d due=%v", p.txtTimeouts, p.typeProbeDue)
+		}
+		failTXT(c, p, late.Add(time.Millisecond), late.Add(2*time.Second), true)
+		if p.txtTimeouts != 1 {
+			t.Fatalf("expiry sent after the late answer: txtTimeouts=%d, want 1", p.txtTimeouts)
 		}
 	})
 }
